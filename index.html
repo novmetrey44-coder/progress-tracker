@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Project Progress Tracker v62</title>
+  <title>Project Progress Tracker v64</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Kantumruy+Pro:wght@400;500;600;700&family=Noto+Sans+Khmer:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -2024,7 +2024,8 @@
 
       <div class="sidebar-footer">
         <div>© 2026 Project Progress Tracker</div>
-        <div id="autoSaveNote" style="margin-top: 3px;">កែទិន្នន័យផ្ទាល់ • រក្សាទុកស្វ័យប្រវត្តិ</div>
+        <div id="autoSaveNote" style="margin-top: 3px; color: var(--emerald); font-weight: 600;">✓ រក្សាទុកស្វ័យប្រវត្តិ (Auto-Save)</div>
+        <div id="lastSavedClock" style="margin-top: 2px; font-size: 11px; color: var(--text-secondary);">Ready</div>
       </div>
     </aside>
 
@@ -2102,6 +2103,10 @@
               <rect x="6" y="14" width="12" height="8"/>
             </svg>
             <span id="printBtnText">Print</span>
+          </button>
+
+          <button type="button" class="btn btn-emerald" id="bindHtmlFileSaveBtn" title="ភ្ជាប់ File HTML នេះដើម្បី Auto-Save ចូល File ផ្ទាល់រាល់ពេលកែ">
+            <span id="bindHtmlFileSaveLabel">💾 Save File: OFF</span>
           </button>
 
           <button type="button" class="btn btn-sky" id="exportJsonBtn" title="Backup ទិន្នន័យជា JSON">
@@ -2600,6 +2605,8 @@
         "Team Scada"
       ];
 
+      const EMBEDDED_SAVED_STATE = null; // __PPT_EMBEDDED_STATE_MARKER__
+
       const DEFAULT_PROJECTS = [
         {
           id: "PRJ-001",
@@ -2774,17 +2781,193 @@
         showToast._t = setTimeout(() => el.classList.remove("show"), 2200);
       }
 
+      const IDB_DB_NAME = "ppt_tracker_db_v1";
+      const IDB_STORE_NAME = "kv_store";
+      let hasSavedFlag = false;
+
+      function openPptIdb() {
+        return new Promise((resolve) => {
+          try {
+            if (!window.indexedDB) { resolve(null); return; }
+            const req = window.indexedDB.open(IDB_DB_NAME, 1);
+            req.onupgradeneeded = () => {
+              const db = req.result;
+              if (!db.objectStoreNames.contains(IDB_STORE_NAME)) {
+                db.createObjectStore(IDB_STORE_NAME);
+              }
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => resolve(null);
+          } catch (e) {
+            resolve(null);
+          }
+        });
+      }
+
+      async function idbSet(key, val) {
+        const db = await openPptIdb();
+        if (!db) return false;
+        return new Promise((resolve) => {
+          try {
+            const tx = db.transaction(IDB_STORE_NAME, "readwrite");
+            tx.objectStore(IDB_STORE_NAME).put(val, key);
+            tx.oncomplete = () => { db.close(); resolve(true); };
+            tx.onerror = () => { db.close(); resolve(false); };
+          } catch (e) {
+            try { db.close(); } catch (_) {}
+            resolve(false);
+          }
+        });
+      }
+
+      async function idbGet(key) {
+        const db = await openPptIdb();
+        if (!db) return null;
+        return new Promise((resolve) => {
+          try {
+            const tx = db.transaction(IDB_STORE_NAME, "readonly");
+            const req = tx.objectStore(IDB_STORE_NAME).get(key);
+            req.onsuccess = () => { const r = req.result; db.close(); resolve(r ?? null); };
+            req.onerror = () => { db.close(); resolve(null); };
+          } catch (e) {
+            try { db.close(); } catch (_) {}
+            resolve(null);
+          }
+        });
+      }
+
+      function writeWindowNameBackup() {
+        try {
+          window.name = JSON.stringify({
+            __pptBackup: true,
+            projects,
+            prefs
+          });
+        } catch (e) {}
+      }
+
+      function readWindowNameBackup() {
+        try {
+          if (window.name && window.name.startsWith("{")) {
+            const parsed = JSON.parse(window.name);
+            if (parsed && parsed.__pptBackup) return parsed;
+          }
+        } catch (e) {}
+        return null;
+      }
+
+      let boundHtmlFileHandle = null;
+      let fileWriteTimer = null;
+      let localStorageAvailable = false;
+
+      function checkLocalStorageWritable() {
+        try {
+          const testK = "__ppt_ls_test__";
+          localStorage.setItem(testK, "1");
+          localStorage.removeItem(testK);
+          localStorageAvailable = true;
+        } catch (e) {
+          localStorageAvailable = false;
+        }
+        return localStorageAvailable;
+      }
+
+      async function writeStateDirectlyIntoBoundHtmlFile() {
+        if (!boundHtmlFileHandle) return false;
+        try {
+          const perm = await boundHtmlFileHandle.queryPermission({ mode: "readwrite" });
+          if (perm !== "granted") {
+            const reqPerm = await boundHtmlFileHandle.requestPermission({ mode: "readwrite" });
+            if (reqPerm !== "granted") return false;
+          }
+          const fileObj = await boundHtmlFileHandle.getFile();
+          const currentHtml = await fileObj.text();
+          const statePayload = JSON.stringify({
+            savedAt: Date.now(),
+            projects,
+            prefs
+          });
+          const markerRegex = /const EMBEDDED_SAVED_STATE = .*?; \/\/ __PPT_EMBEDDED_STATE_MARKER__/;
+          if (!markerRegex.test(currentHtml)) return false;
+          const updatedHtml = currentHtml.replace(
+            markerRegex,
+            `const EMBEDDED_SAVED_STATE = ${statePayload}; // __PPT_EMBEDDED_STATE_MARKER__`
+          );
+          const writable = await boundHtmlFileHandle.createWritable();
+          await writable.write(updatedHtml);
+          await writable.close();
+          const lbl = document.getElementById("bindHtmlFileSaveLabel");
+          if (lbl) lbl.textContent = `💾 Saved File ✓ ${nowClock()}`;
+          return true;
+        } catch (err) {
+          return false;
+        }
+      }
+
+      function scheduleWriteToBoundHtmlFile() {
+        if (!boundHtmlFileHandle) return;
+        clearTimeout(fileWriteTimer);
+        fileWriteTimer = setTimeout(() => {
+          writeStateDirectlyIntoBoundHtmlFile();
+        }, 450);
+      }
+
+      function updateAutoSaveVisual(statusText) {
+        const clockEl = document.getElementById("lastSavedClock");
+        const noteEl = document.getElementById("autoSaveNote");
+        const badgeEl = document.getElementById("autoSyncStatusBadge");
+        const tStr = nowClock();
+        const modeTag = boundHtmlFileHandle
+          ? "HTML File + Browser"
+          : (localStorageAvailable ? "Browser Storage" : "⚠️ Restricted Preview");
+        if (clockEl) clockEl.textContent = statusText || `Saved ✓ ${tStr} (${modeTag})`;
+        if (noteEl) {
+          noteEl.style.color = (boundHtmlFileHandle || localStorageAvailable) ? "var(--emerald)" : "var(--amber)";
+          noteEl.textContent = (boundHtmlFileHandle || localStorageAvailable)
+            ? `✓ Auto-Save (${tStr})`
+            : `⚠️ សូមបើកក្នុង Chrome/Edge ឬចុច 💾 Save File`;
+        }
+        if (badgeEl && !badgeEl.textContent.startsWith("Synced")) {
+          badgeEl.textContent = `Auto-Saved ✓ ${tStr}`;
+        }
+      }
+
       function loadState() {
+        checkLocalStorageWritable();
+        let loadedFromStorage = false;
+
+        // 1. Check browser localStorage first (most recent edits in this browser)
         try {
           const rawP = localStorage.getItem(DATA_KEY);
-          if (rawP) {
+          if (rawP !== null) {
             const parsedP = JSON.parse(rawP);
-            if (Array.isArray(parsedP) && parsedP.length > 0) {
+            if (Array.isArray(parsedP)) {
               projects = parsedP;
+              loadedFromStorage = true;
+              hasSavedFlag = true;
             }
           }
         } catch (e) {}
-        if (!projects.length) {
+
+        // 2. Check EMBEDDED_SAVED_STATE inside the HTML file itself (if saved directly to file)
+        if (!loadedFromStorage && EMBEDDED_SAVED_STATE && Array.isArray(EMBEDDED_SAVED_STATE.projects)) {
+          projects = EMBEDDED_SAVED_STATE.projects;
+          loadedFromStorage = true;
+          hasSavedFlag = true;
+        }
+
+        // 3. Check window.name backup
+        if (!loadedFromStorage) {
+          const wn = readWindowNameBackup();
+          if (wn && Array.isArray(wn.projects)) {
+            projects = wn.projects;
+            loadedFromStorage = true;
+            hasSavedFlag = true;
+          }
+        }
+
+        // 4. Default sample projects only when completely fresh
+        if (!loadedFromStorage && !projects.length) {
           projects = DEFAULT_PROJECTS.map((x) => ({ ...x }));
         }
 
@@ -2792,23 +2975,79 @@
           const rawPref = localStorage.getItem(PREF_KEY);
           if (rawPref) {
             prefs = { ...DEFAULT_PREFS, ...JSON.parse(rawPref) };
+          } else if (EMBEDDED_SAVED_STATE && EMBEDDED_SAVED_STATE.prefs && typeof EMBEDDED_SAVED_STATE.prefs === "object") {
+            prefs = { ...DEFAULT_PREFS, ...EMBEDDED_SAVED_STATE.prefs };
+          } else {
+            const wn = readWindowNameBackup();
+            if (wn && wn.prefs && typeof wn.prefs === "object") {
+              prefs = { ...DEFAULT_PREFS, ...wn.prefs };
+            }
+          }
+        } catch (e) {}
+      }
+
+      async function hydrateFromIndexedDbIfNeeded() {
+        if (hasSavedFlag) return;
+        try {
+          const idbProjects = await idbGet(DATA_KEY);
+          if (Array.isArray(idbProjects)) {
+            projects = idbProjects;
+            hasSavedFlag = true;
+            try { localStorage.setItem(DATA_KEY, JSON.stringify(projects)); } catch (e) {}
+            writeWindowNameBackup();
+            renderAll();
+            updateAutoSaveVisual(`Restored ✓ ${nowClock()}`);
+          }
+          const idbPrefs = await idbGet(PREF_KEY);
+          if (idbPrefs && typeof idbPrefs === "object") {
+            prefs = { ...DEFAULT_PREFS, ...idbPrefs };
+            try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch (e) {}
+            applyThemeAndLang();
           }
         } catch (e) {}
       }
 
       function saveProjects(notify = false) {
+        hasSavedFlag = true;
+        const serialized = JSON.stringify(projects);
         try {
-          localStorage.setItem(DATA_KEY, JSON.stringify(projects));
+          localStorage.setItem(DATA_KEY, serialized);
         } catch (e) {}
-        const clockEl = document.getElementById("lastSavedClock");
-        if (clockEl) clockEl.textContent = `Updated ${nowClock()}`;
-        if (notify) showToast(I18N[prefs.lang]?.savedToast || "Saved");
+        writeWindowNameBackup();
+        idbSet(DATA_KEY, projects);
+        scheduleWriteToBoundHtmlFile();
+        updateAutoSaveVisual(`Saved ✓ ${nowClock()}`);
+        if (notify) showToast(I18N[prefs.lang]?.savedToast || "បានរក្សាទុកស្វ័យប្រវត្តិ ✓");
       }
 
       function savePrefs() {
         try {
           localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
         } catch (e) {}
+        writeWindowNameBackup();
+        idbSet(PREF_KEY, prefs);
+        scheduleWriteToBoundHtmlFile();
+      }
+
+      function flushAllPendingEditsAndSave() {
+        document.querySelectorAll("#progressStandardTableBody [data-rep-field]").forEach((el) => {
+          const idx = Number(el.dataset.idx);
+          const field = el.dataset.repField;
+          if (!Number.isInteger(idx) || !projects[idx] || !field) return;
+          if (field === "progress") {
+            projects[idx].progress = Math.max(0, Math.min(100, Number(el.value) || 0));
+            if (prefs.autoStatusRule !== false) {
+              projects[idx].status = normalizeStatusFromPct(projects[idx].progress);
+            }
+          } else {
+            projects[idx][field] = el.value;
+          }
+        });
+        const remTaEl = document.getElementById("remarksPopoverTextarea");
+        if (remTaEl && document.activeElement === remTaEl && Number.isInteger(activeRemarkIdx) && projects[activeRemarkIdx]) {
+          projects[activeRemarkIdx].note = remTaEl.value;
+        }
+        saveProjects(false);
       }
 
       function applyThemeAndLang() {
@@ -5000,18 +5239,38 @@
             if (!Number.isInteger(idx) || !projects[idx] || !field) return;
 
             if (field === "progress") {
-              projects[idx].progress = Math.max(0, Math.min(100, Number(target.value) || 0));
+              const pct = Math.max(0, Math.min(100, Number(target.value) || 0));
+              projects[idx].progress = pct;
               if (prefs.autoStatusRule !== false) {
-                projects[idx].status = normalizeStatusFromPct(projects[idx].progress);
+                projects[idx].status = normalizeStatusFromPct(pct);
+              }
+              const rowEl = target.closest("tr");
+              if (rowEl) {
+                const color = getStatusColor(projects[idx].status);
+                const fillEl = rowEl.querySelector(".progress-mini-fill");
+                if (fillEl) {
+                  fillEl.style.width = pct + "%";
+                  fillEl.style.background = color;
+                }
+                const stSel = rowEl.querySelector('select[data-rep-field="status"]');
+                if (stSel) {
+                  stSel.value = canonicalStatus(projects[idx].status);
+                  stSel.style.color = color;
+                }
               }
               saveProjects(false);
               renderKPIs();
               renderChart();
+              renderStatusBreakdownChart();
+              renderProgressTierChart();
               renderSummaryQuickTable();
             } else {
               projects[idx][field] = target.value;
               saveProjects(false);
-              if (field === "name") renderChart();
+              if (field === "name") {
+                renderChart();
+                renderSummaryQuickTable();
+              }
             }
           });
 
@@ -5362,6 +5621,33 @@
           });
         }
 
+        const bindHtmlFileSaveBtn = document.getElementById("bindHtmlFileSaveBtn");
+        const bindHtmlFileSaveLabel = document.getElementById("bindHtmlFileSaveLabel");
+        if (bindHtmlFileSaveBtn) {
+          bindHtmlFileSaveBtn.addEventListener("click", async () => {
+            if (!window.showOpenFilePicker) {
+              showToast("Browser នេះមិនគាំទ្រ Save ចូល File ផ្ទាល់ទេ (ប្រើ Chrome/Edge លើ PC)");
+              return;
+            }
+            try {
+              const [handle] = await window.showOpenFilePicker({
+                types: [{ description: "HTML Dashboard File", accept: { "text/html": [".html", ".htm"] } }],
+                multiple: false
+              });
+              if (!handle) return;
+              boundHtmlFileHandle = handle;
+              const ok = await writeStateDirectlyIntoBoundHtmlFile();
+              if (ok) {
+                if (bindHtmlFileSaveLabel) bindHtmlFileSaveLabel.textContent = "💾 Save File: ON ✓";
+                showToast("បានភ្ជាប់ File HTML រួចរាល់ — រាល់ការកែនឹង Auto-Save ចូល File ផ្ទាល់!");
+              } else {
+                boundHtmlFileHandle = null;
+                showToast("សូមជ្រើសរើស File project-progress-tracker-v64.html ដែលកំពុងបើកនេះ");
+              }
+            } catch (err) {}
+          });
+        }
+
         const exportJsonBtn = document.getElementById("exportJsonBtn");
         if (exportJsonBtn) {
           exportJsonBtn.addEventListener("click", () => {
@@ -5519,8 +5805,15 @@
         bindEvents();
         applyThemeAndLang();
         renderAll();
-        const clockEl = document.getElementById("lastSavedClock");
-        if (clockEl) clockEl.textContent = `Updated ${nowClock()}`;
+        hydrateFromIndexedDbIfNeeded();
+        updateAutoSaveVisual(`Auto-Save Ready • ${nowClock()}`);
+
+        window.addEventListener("pagehide", flushAllPendingEditsAndSave);
+        window.addEventListener("beforeunload", flushAllPendingEditsAndSave);
+        document.addEventListener("visibilitychange", () => {
+          if (document.hidden) flushAllPendingEditsAndSave();
+        });
+
         if (typeof window.__triggerSheetAutoSync === "function") {
           setTimeout(() => window.__triggerSheetAutoSync(true), 600);
         }
